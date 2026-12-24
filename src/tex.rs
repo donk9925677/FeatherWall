@@ -408,6 +408,15 @@ fn crop_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<
 
 /// Decode a Wallpaper Engine `.tex` binary into RGBA8 pixels + optional TEXS spritesheet frame list.
 pub unsafe fn decode_tex(data: &[u8]) -> Result<DecodedTex, String> {
+    decode_tex_impl(data, true)
+}
+
+/// Decode a `.tex` file preserving raw `(R, G)` channels for `FORMAT_RG88` flow vector maps.
+pub unsafe fn decode_tex_flow_mask(data: &[u8]) -> Result<DecodedTex, String> {
+    decode_tex_impl(data, false)
+}
+
+unsafe fn decode_tex_impl(data: &[u8], rg88_as_la: bool) -> Result<DecodedTex, String> {
     let mut cur = Cursor::new(data);
     let magic1 = cur.read_cstr(16)?;
     if !magic1.starts_with("TEXV") {
@@ -544,17 +553,30 @@ pub unsafe fn decode_tex(data: &[u8]) -> Result<DecodedTex, String> {
             4 => (mw, mh, decode_dxt5(&payload, mw, mh)),
             7 => (mw, mh, decode_dxt1(&payload, mw, mh)),
             8 => {
-                // RG88
+                // FORMAT_RG88: Wallpaper Engine ConvertTexture0Format swizzles albedo/particle
+                // RG88 textures to `.rrrg` (luminance + alpha), while raw RG flowmaps keep `.rg01`.
                 let count = (mw as usize) * (mh as usize);
                 let mut v = vec![0u8; count * 4];
-                for i in 0..count {
-                    let s = i * 2;
-                    let r = *payload.get(s).unwrap_or(&0);
-                    let g = *payload.get(s + 1).unwrap_or(&0);
-                    v[i * 4] = r;
-                    v[i * 4 + 1] = g;
-                    v[i * 4 + 2] = 0;
-                    v[i * 4 + 3] = 255;
+                if rg88_as_la {
+                    for i in 0..count {
+                        let s = i * 2;
+                        let lum = *payload.get(s).unwrap_or(&0);
+                        let alpha = *payload.get(s + 1).unwrap_or(&0);
+                        v[i * 4] = lum;
+                        v[i * 4 + 1] = lum;
+                        v[i * 4 + 2] = lum;
+                        v[i * 4 + 3] = alpha;
+                    }
+                } else {
+                    for i in 0..count {
+                        let s = i * 2;
+                        let r = *payload.get(s).unwrap_or(&0);
+                        let g = *payload.get(s + 1).unwrap_or(&0);
+                        v[i * 4] = r;
+                        v[i * 4 + 1] = g;
+                        v[i * 4 + 2] = 0;
+                        v[i * 4 + 3] = 255;
+                    }
                 }
                 (mw, mh, v)
             }

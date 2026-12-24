@@ -328,6 +328,7 @@ impl Player {
             self.last_conflict_check = Instant::now();
         }
 
+        let was_hidden = self.hidden;
         self.hidden = self.pause_covered
             && if self.test {
                 self.simulate_cover && self.born.elapsed().as_secs() >= 4
@@ -347,7 +348,7 @@ impl Player {
                 }
                 if !effectively_paused {
                     let _ = renderer
-                        .tick(false)
+                        .tick(was_hidden)
                         .map_err(|e| format!("场景渲染异常: {e}"))?;
                 }
             }

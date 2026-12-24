@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 use windows::{
-    core::{w, Interface, Result},
+    core::{w, Interface, Result, PCWSTR},
     Foundation::Numerics::Matrix3x2,
     Win32::{
         Foundation::*,
@@ -154,8 +154,25 @@ fn transform(s: f32, x: f32, y: f32) -> Matrix3x2 {
     }
 }
 
+unsafe fn pick_icon_font(dw: &IDWriteFactory) -> PCWSTR {
+    let mut collection = None;
+    if dw.GetSystemFontCollection(&mut collection, false).is_ok() {
+        if let Some(col) = collection {
+            for face in [w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")] {
+                let mut index = 0;
+                let mut exists = BOOL(0);
+                if col.FindFamilyName(face, &mut index, &mut exists).is_ok() && exists.as_bool() {
+                    return face;
+                }
+            }
+        }
+    }
+    w!("Segoe MDL2 Assets")
+}
+
 struct Resources {
     dw: IDWriteFactory,
+    icon_font: PCWSTR,
     formats: HashMap<(i32, u8), IDWriteTextFormat>,
     images: HashMap<usize, (Image, ID2D1Bitmap, u64)>,
     frame: u64,
@@ -165,7 +182,7 @@ impl Resources {
         if let std::collections::hash_map::Entry::Vacant(e) = self.formats.entry((size, style)) {
             let icon = style & 4 != 0;
             let face = if icon {
-                w!("Segoe Fluent Icons")
+                self.icon_font
             } else {
                 w!("Microsoft YaHei UI")
             };
@@ -180,7 +197,7 @@ impl Resources {
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 size as f32,
-                w!("zh-CN"),
+                if icon { w!("en-US") } else { w!("zh-CN") },
             )?;
             f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -525,6 +542,8 @@ impl Gpu {
         let target = dev.CreateTargetForHwnd(hwnd, false)?;
         let root = dev.CreateVisual()?;
         target.SetRoot(&root)?;
+        let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let icon_font = pick_icon_font(&dw);
         Ok(Self {
             _target: target,
             root,
@@ -535,7 +554,8 @@ impl Gpu {
             hardware,
             draws: 0,
             resources: Resources {
-                dw: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
+                dw,
+                icon_font,
                 formats: HashMap::new(),
                 images: HashMap::new(),
                 frame: 0,
@@ -769,6 +789,35 @@ fn interruption_is_continuous() {
         turn.sample(t + std::time::Duration::from_millis(500)),
         (0., 0.)
     );
+}
+#[test]
+fn icon_font_covers_all_glyphs() {
+    unsafe {
+        let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+        let face = pick_icon_font(&dw);
+        let mut collection = None;
+        dw.GetSystemFontCollection(&mut collection, false).unwrap();
+        let col = collection.unwrap();
+        let mut index = 0;
+        let mut exists = BOOL(0);
+        col.FindFamilyName(face, &mut index, &mut exists).unwrap();
+        assert!(exists.as_bool(), "selected icon font not installed");
+        let family = col.GetFontFamily(index).unwrap();
+        let font = family
+            .GetFirstMatchingFont(
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+            )
+            .unwrap();
+        for &icon in crate::icons::Icon::ALL {
+            let cp = icon.glyph() as u32;
+            assert!(
+                font.HasCharacter(cp).unwrap().as_bool(),
+                "missing glyph for {icon:?} (U+{cp:04X})"
+            );
+        }
+    }
 }
 #[test]
 #[ignore = "requires a desktop compositor"]

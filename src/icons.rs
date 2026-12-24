@@ -1,4 +1,4 @@
-//! Segoe Fluent Icons, rasterized by DirectWrite at monitor DPI.
+//! Segoe Fluent Icons (Win11) / Segoe MDL2 Assets (Win10), rasterized by DirectWrite at monitor DPI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     GridAll,
@@ -34,6 +34,40 @@ pub enum Icon {
     Layers,
 }
 impl Icon {
+    #[cfg(test)]
+    pub const ALL: &'static [Icon] = &[
+        Icon::GridAll,
+        Icon::Heart,
+        Icon::HeartFilled,
+        Icon::Video,
+        Icon::Scene,
+        Icon::Web,
+        Icon::Photo,
+        Icon::Folder,
+        Icon::Import,
+        Icon::Settings,
+        Icon::Search,
+        Icon::Refresh,
+        Icon::Play,
+        Icon::Pause,
+        Icon::Stop,
+        Icon::Volume,
+        Icon::VolumeMute,
+        Icon::Expand,
+        Icon::Back,
+        Icon::Close,
+        Icon::PanelRight,
+        Icon::Plus,
+        Icon::Trash,
+        Icon::Tray,
+        Icon::ChevronLeft,
+        Icon::ChevronRight,
+        Icon::Gauge,
+        Icon::Monitor,
+        Icon::Sparkles,
+        Icon::Shield,
+        Icon::Layers,
+    ];
     pub fn glyph(self) -> char {
         use Icon::*;
         char::from_u32(match self {
