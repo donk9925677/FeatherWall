@@ -34,6 +34,29 @@ impl App {
                 self.fast_timer_ms = 0;
             }
         }
+        // Switch monitor cadence: 150ms when occluded/sleeping so returning to desktop resumes
+        // almost instantaneously, and 1000ms while actively visible (or during automated probes).
+        let desired_mon = if self.player.is_none() && self.sleeping.is_none() {
+            0
+        } else if self.probe || self.player.as_ref().is_some_and(|p| p.test) {
+            1000
+        } else if self.sleeping.is_some()
+            || self.player.as_ref().is_some_and(|p| p.hidden && !p.paused)
+        {
+            150
+        } else {
+            1000
+        };
+        if desired_mon != self.monitor_timer_ms {
+            if self.monitor_timer_ms != 0 {
+                let _ = KillTimer(self.window, TIMER_MONITOR);
+            }
+            if desired_mon != 0 && SetTimer(self.window, TIMER_MONITOR, desired_mon, None) != 0 {
+                self.monitor_timer_ms = desired_mon;
+            } else {
+                self.monitor_timer_ms = 0;
+            }
+        }
     }
 
     pub(super) unsafe fn sync(&mut self) {
@@ -191,6 +214,7 @@ impl App {
         let _ = KillTimer(self.window, TIMER_MONITOR);
         let _ = KillTimer(self.window, TIMER_RENDER);
         self.fast_timer_ms = 0;
+        self.monitor_timer_ms = 0;
         self.player = None;
         self.sleeping = None;
         self.blocked = None;
@@ -337,6 +361,7 @@ impl App {
                     alert(self.window, "无法启动播放监控。");
                     return;
                 }
+                self.monitor_timer_ms = 1000;
             }
             Err(e) => {
                 self.custom_note = Some((format!("无法应用：{e}"), 2));
@@ -885,12 +910,23 @@ impl App {
                 return;
             }
             if p.hidden && !p.paused && self.settings.sleep {
+                // Keep 15s threshold for automated `--probe-sleep` tests, but in normal desktop use
+                // avoid destroying the surface/GPU after just 15s (which caused 2-4s cold-reload stalls
+                // whenever returning to desktop). Paused scenes/videos already consume ~0.00% CPU while
+                // keeping their last frame immediately visible on the desktop.
+                let sleep_secs = if p.test {
+                    15
+                } else if matches!(p.source, MediaSource::Scene { .. }) {
+                    600
+                } else {
+                    180
+                };
                 if self
                     .blocked
                     .get_or_insert_with(std::time::Instant::now)
                     .elapsed()
                     .as_secs()
-                    >= 15
+                    >= sleep_secs
                 {
                     self.sleeping = Some((p.source.clone(), p.isolated, p.trusted_legacy.clone()));
                     self.player = None;

@@ -5,7 +5,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{
-            Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
+            Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
             Gdi::*,
         },
         System::{
@@ -445,19 +445,64 @@ pub unsafe fn detect_conflict() -> Option<String> {
     }
 }
 
-/// Accurate full-screen / maximized foreground occlusion detection that ignores cloaked UWP/shell windows.
-pub unsafe fn covered() -> bool {
-    let fg = GetForegroundWindow();
-    if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
-        return false;
+struct OcclusionProbe {
+    target_work: RECT,
+    target_full: RECT,
+    covered: bool,
+}
+
+fn rect_covers(win: RECT, area: RECT, tol: i32) -> bool {
+    (area.right > area.left && area.bottom > area.top)
+        && win.left <= area.left + tol
+        && win.top <= area.top + tol
+        && win.right >= area.right - tol
+        && win.bottom >= area.bottom - tol
+}
+
+unsafe fn visible_window_bounds(hwnd: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        (&mut r as *mut RECT).cast(),
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok()
+        && r.right > r.left
+        && r.bottom > r.top
+    {
+        return Some(r);
     }
-    let ex = WINDOW_EX_STYLE(GetWindowLongW(fg, GWL_EXSTYLE) as u32);
-    if ex.contains(WS_EX_TOOLWINDOW) {
-        return false;
+    GetWindowRect(hwnd, &mut r).ok()?;
+    Some(r)
+}
+
+unsafe extern "system" fn occlusion_enum_proc(hwnd: HWND, data: LPARAM) -> BOOL {
+    let probe = &mut *(data.0 as *mut OcclusionProbe);
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return TRUE;
+    }
+    let ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+    if ex.contains(WS_EX_TOOLWINDOW)
+        || ex.contains(WS_EX_NOACTIVATE)
+        || (ex.contains(WS_EX_LAYERED) && ex.contains(WS_EX_TRANSPARENT))
+    {
+        return TRUE;
+    }
+    // Skip fully transparent / translucent overlay windows that don't actually block the desktop.
+    if ex.contains(WS_EX_LAYERED) {
+        let mut alpha = 255u8;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+            && flags.contains(LWA_ALPHA)
+            && alpha < 230
+        {
+            return TRUE;
+        }
     }
     let mut cloaked: u32 = 0;
     if DwmGetWindowAttribute(
-        fg,
+        hwnd,
         DWMWA_CLOAKED,
         (&mut cloaked as *mut u32).cast(),
         std::mem::size_of::<u32>() as u32,
@@ -465,33 +510,109 @@ pub unsafe fn covered() -> bool {
     .is_ok()
         && cloaked != 0
     {
-        return false;
+        return TRUE;
     }
     let mut class = [0u16; 64];
-    let len = GetClassNameW(fg, &mut class) as usize;
+    let len = GetClassNameW(hwnd, &mut class) as usize;
+    let cname = String::from_utf16_lossy(&class[..len]);
+    // EnumWindows walks top-to-bottom in Z-order. In Win+D ("Show Desktop") mode, Windows raises
+    // the desktop WorkerW/Progman hosting SHELLDLL_DefView above normal app windows without
+    // minimizing them — anything below it in Z-order is behind the desktop and cannot occlude it.
+    if (cname == "WorkerW" || cname == "Progman")
+        && FindWindowExW(hwnd, None, w!("SHELLDLL_DefView"), None).is_ok()
+    {
+        return FALSE;
+    }
     if matches!(
-        String::from_utf16_lossy(&class[..len]).as_str(),
+        cname.as_str(),
         "WorkerW"
             | "Progman"
             | "Shell_TrayWnd"
             | "Shell_SecondaryTrayWnd"
             | "NotifyIconOverflowWindow"
             | "Windows.UI.Core.CoreWindow"
+            | "EdgeUiInputTopWndClass"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "Xaml_WindowedPopupClass"
+            | "FeatherWall.Surface"
     ) {
-        return false;
+        return TRUE;
     }
-    let mut r = RECT::default();
-    if GetWindowRect(fg, &mut r).is_err() {
-        return false;
+
+    let Some(r) = visible_window_bounds(hwnd) else {
+        return TRUE;
+    };
+    let tol = if IsZoomed(hwnd).as_bool() { 10 } else { 4 };
+    if rect_covers(r, probe.target_work, tol) || rect_covers(r, probe.target_full, tol) {
+        probe.covered = true;
+        return FALSE;
     }
+    TRUE
+}
+
+/// Accurate desktop occlusion detection across all visible non-minimized top-level windows
+/// on the primary desktop monitor — catches both foreground fullscreen/maximized windows AND
+/// maximized windows sitting behind a focused smaller window, while ignoring cloaked UWP/shell windows.
+pub unsafe fn covered() -> bool {
+    let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    if !GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+    if !GetMonitorInfoW(primary, &mut info).as_bool() {
         return false;
     }
-    let m = info.rcWork;
-    // Allow small DWM invisible border tolerance (up to 8px)
-    r.left <= m.left + 2 && r.top <= m.top + 2 && r.right >= m.right - 2 && r.bottom >= m.bottom - 2
+    let mut probe = OcclusionProbe {
+        target_work: info.rcWork,
+        target_full: info.rcMonitor,
+        covered: false,
+    };
+    let _ = EnumWindows(
+        Some(occlusion_enum_proc),
+        LPARAM(&mut probe as *mut OcclusionProbe as isize),
+    );
+    probe.covered
+}
+
+#[test]
+fn occlusion_rect_coverage_logic() {
+    let work = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+    // Maximized window with slight DWM frame inset/outset covers work area.
+    assert!(rect_covers(
+        RECT {
+            left: -7,
+            top: 0,
+            right: 1927,
+            bottom: 1047,
+        },
+        work,
+        10
+    ));
+    // Small focused window does not cover desktop.
+    assert!(!rect_covers(
+        RECT {
+            left: 300,
+            top: 200,
+            right: 1100,
+            bottom: 700,
+        },
+        work,
+        4
+    ));
+    // Window on secondary monitor (x >= 1920) does not cover primary desktop.
+    assert!(!rect_covers(
+        RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1040,
+        },
+        work,
+        10
+    ));
 }

@@ -355,6 +355,7 @@ pub struct App {
     probe: bool,
     initial_frame: bool,
     fast_timer_ms: u32,
+    monitor_timer_ms: u32,
     preview_gen: Arc<AtomicU64>,
     preview_slot: Arc<Mutex<Option<PreviewResult>>>,
     preview_tx: Option<mpsc::Sender<PreviewJob>>,
@@ -581,6 +582,7 @@ impl App {
             probe,
             initial_frame: true,
             fast_timer_ms: 0,
+            monitor_timer_ms: 0,
             preview_gen,
             preview_slot,
             preview_tx,
@@ -1634,6 +1636,7 @@ unsafe fn probe(app: &mut App, mode: &str) -> Result<()> {
         if SetTimer(app.window, TIMER_MONITOR, 1000, None) == 0 {
             return Err(E_FAIL.into());
         }
+        app.monitor_timer_ms = 1000;
         app.update_fast_timer();
     }
     if SetTimer(app.window, TIMER_PROBE, 35000, None) == 0 {
