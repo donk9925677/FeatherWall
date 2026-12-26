@@ -27,9 +27,30 @@ fn read_u32_le<R: Read>(r: &mut R) -> Result<u32, String> {
     Ok(u32::from_le_bytes(buf))
 }
 
+fn normalize_rel(rel: &str) -> Option<String> {
+    if rel.contains([':', '\0']) || rel.chars().any(char::is_control) {
+        return None;
+    }
+    let replaced = rel.replace('\\', "/");
+    let mut parts = Vec::new();
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
 fn norm_key(path: &str) -> String {
-    path.trim_start_matches(['/', '\\', '.'])
-        .replace('\\', "/")
+    normalize_rel(path)
+        .unwrap_or_else(|| path.replace('\\', "/"))
         .to_ascii_lowercase()
 }
 
@@ -150,7 +171,7 @@ impl AssetSource {
     }
 
     pub fn read_bytes(&self, rel: &str) -> Option<Vec<u8>> {
-        let clean = rel.trim_start_matches(['/', '\\']).replace('\\', "/");
+        let clean = normalize_rel(rel)?;
         if !crate::sandbox::safe_relative(Path::new(&clean)) {
             return None;
         }
@@ -182,34 +203,66 @@ impl AssetSource {
 
     pub fn list_matching(&self, prefix: &str, ext: &str) -> Vec<String> {
         let mut out = Vec::new();
-        let pref = prefix.to_ascii_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        let pref = normalize_rel(prefix)
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let pref_dir = if pref.is_empty() {
+            String::new()
+        } else {
+            format!("{pref}/")
+        };
         let ext_l = ext.to_ascii_lowercase();
         if let Some(pkg) = &self.pkg {
             for e in pkg.entries() {
                 let k = norm_key(&e.path);
-                if k.starts_with(&pref) && k.ends_with(&ext_l) {
-                    out.push(e.path.clone());
+                let in_pref = pref_dir.is_empty() || k.starts_with(&pref_dir);
+                if in_pref && k.ends_with(&ext_l) && seen.insert(k) {
+                    out.push(e.path.replace('\\', "/"));
                 }
             }
         }
-        let dir = self.root.join(prefix.trim_end_matches('/'));
+        let dir = if pref.is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(&pref)
+        };
         if dir.is_dir() {
-            collect_dir(&self.root, &dir, &ext_l, &mut out);
+            let mut local = Vec::new();
+            collect_dir(&self.root, &dir, &ext_l, &mut local);
+            for item in local {
+                let k = norm_key(&item);
+                if seen.insert(k) {
+                    out.push(item);
+                }
+            }
         }
-        out.sort();
-        out.dedup();
+        out.sort_by_key(|s| s.to_ascii_lowercase());
         out
     }
 
     #[allow(dead_code)]
     pub fn has_entry(&self, rel: &str) -> bool {
-        let clean = rel.trim_start_matches(['/', '\\']).replace('\\', "/");
+        let Some(clean) = normalize_rel(rel) else {
+            return false;
+        };
+        if !crate::sandbox::safe_relative(Path::new(&clean)) {
+            return false;
+        }
         if let Some(pkg) = &self.pkg {
             if pkg.contains(&clean) {
                 return true;
             }
         }
-        self.root.join(&clean).is_file()
+        if contained_file(&self.root, Path::new(&clean)).is_some() {
+            return true;
+        }
+        if let Some(shared) = &self.shared_assets {
+            if contained_file(shared, Path::new(&clean)).is_some() {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -286,4 +339,52 @@ fn roundtrip_pkg() {
 
     let _ = fs::remove_file(&pkg_path);
     let _ = fs::remove_dir(&dir);
+}
+
+#[test]
+fn asset_source_normalization_bom_and_security() {
+    let dir = std::env::temp_dir().join(format!("fw-pkg-norm-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("models")).unwrap();
+    fs::create_dir_all(dir.join("sounds")).unwrap();
+    fs::create_dir_all(dir.join("sounds_extra")).unwrap();
+    // Write BOM-prefixed JSON into pkg and an unpacked override/sound on disk.
+    let pkg_path = dir.join("scene.pkg");
+    let mut blob = Vec::new();
+    let magic = b"PKGV0024";
+    blob.extend_from_slice(&(magic.len() as u32).to_le_bytes());
+    blob.extend_from_slice(magic);
+    blob.extend_from_slice(&2u32.to_le_bytes());
+    let e1_name = b"models\\Test.json";
+    let e1_body = "\u{feff}{\"ok\":true}".as_bytes();
+    let e2_name = b"sounds/bgm.mp3";
+    let e2_body = b"ID3";
+    blob.extend_from_slice(&(e1_name.len() as u32).to_le_bytes());
+    blob.extend_from_slice(e1_name);
+    blob.extend_from_slice(&0u32.to_le_bytes());
+    blob.extend_from_slice(&(e1_body.len() as u32).to_le_bytes());
+    blob.extend_from_slice(&(e2_name.len() as u32).to_le_bytes());
+    blob.extend_from_slice(e2_name);
+    blob.extend_from_slice(&(e1_body.len() as u32).to_le_bytes());
+    blob.extend_from_slice(&(e2_body.len() as u32).to_le_bytes());
+    blob.extend_from_slice(e1_body);
+    blob.extend_from_slice(e2_body);
+    fs::write(&pkg_path, &blob).unwrap();
+    fs::write(dir.join("sounds/BGM.MP3"), b"dup").unwrap();
+    fs::write(dir.join("sounds_extra/other.mp3"), b"nope").unwrap();
+
+    let src = AssetSource::open(&dir, None).unwrap();
+    // Leading ./, backslashes, repeated slashes, and case differences must resolve and strip BOM.
+    assert_eq!(src.read_text("./models//./test.JSON").unwrap(), r#"{"ok":true}"#);
+    // Directory traversal must always be rejected.
+    assert!(src.read_bytes("../secret.txt").is_none());
+    assert!(src.read_bytes("models/../models/Test.json").is_none());
+    assert!(src.has_entry("./models/test.json"));
+    assert!(!src.has_entry("../models/test.json"));
+    // list_matching respects directory boundary and deduplicates case-insensitively.
+    let list = src.list_matching("sounds/", ".mp3");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].to_ascii_lowercase(), "sounds/bgm.mp3");
+
+    let _ = fs::remove_dir_all(&dir);
 }

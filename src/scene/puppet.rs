@@ -134,11 +134,11 @@ fn parse_mesh(d: &[u8]) -> Option<ParsedMesh<'_>> {
     if word(d, end + 29)? != 0x0180000f {
         return None;
     }
-    let len = word(d, end + 33)? as usize;
+    let len = word(d, end.checked_add(33)?)? as usize;
     if len % 80 != 0 || !(240..=65536 * 80).contains(&len) {
         return None;
     }
-    let begin = end + 37;
+    let begin = end.checked_add(37)?;
     let stop = begin.checked_add(len)?;
     let raw_verts = d.get(begin..stop)?;
     let idx_len = word(d, stop)? as usize;
@@ -146,7 +146,7 @@ fn parse_mesh(d: &[u8]) -> Option<ParsedMesh<'_>> {
         return None;
     }
     let idx_end = stop.checked_add(4)?.checked_add(idx_len)?;
-    let indices = d.get(stop + 4..idx_end)?;
+    let indices = d.get(stop.checked_add(4)?..idx_end)?;
     Some(ParsedMesh { raw_verts, indices })
 }
 
@@ -241,10 +241,17 @@ pub(super) fn bake(
                 }
                 let u = (w0 * a.u + w1 * b.u + w2 * c.u) * inv_area;
                 let v = (w0 * a.v + w1 * b.v + w2 * c.v) * inv_area;
-                if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                if !(-1e-4..=1.0 + 1e-4).contains(&u) || !(-1e-4..=1.0 + 1e-4).contains(&v) {
                     continue;
                 }
-                let sample = sample_bilinear(&tex.rgba, w, h, u, v, is_mask);
+                let sample = sample_bilinear(
+                    &tex.rgba,
+                    w,
+                    h,
+                    u.clamp(0.0, 1.0),
+                    v.clamp(0.0, 1.0),
+                    is_mask,
+                );
                 let dst = (j * w + i) * 4;
                 if is_mask {
                     if sample[0] > out[dst] {

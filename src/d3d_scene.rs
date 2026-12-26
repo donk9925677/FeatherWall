@@ -12,6 +12,7 @@ use windows::{
             Direct3D::{Fxc::D3DCompile, *},
             Direct3D11::*,
             Dxgi::{Common::*, *},
+            Gdi::ScreenToClient,
         },
         UI::WindowsAndMessaging::GetCursorPos,
     },
@@ -176,8 +177,10 @@ cbuffer LayerCB : register(b0) {
     float4 sway_params;        // (speed, scale, strength, phase)
     float4 colorkey_params;    // (kr, kg, kb, tol)
     float4 extra_flags;        // (fuzz, has_ck, has_op_mask, godrays_intensity)
-    float4 extra_flags2;       // (0, 0, pulse_speed, pulse_min)
-    float4 xray_params;        // (mouse_u, mouse_v, radius, feather_or_neg)
+    float4 extra_flags2;       // (ck_key_alpha, godrays_thr, pulse_speed, pulse_min)
+    float4 rounded_params;     // (radius, softness, opacity_or_zero, layer_aspect_h_over_w)
+    float4 rounded_size;       // (size_x, size_y, blend_mode_ps, 0)  blend_mode_ps: 0=std, 1=screen, 2=multiply
+    float4 xray_params;        // (mouse_lu_x, mouse_lu_y, radius, feather)
 };
 
 Texture2D mainTex : register(t0);
@@ -246,15 +249,17 @@ float4 PSMain(VSOut i) : SV_TARGET {
         lu += sin(d) * wave2_dir.zw * wave2_params.z * m;
     }
 
-    // Scroll + repeat
-    bool scrolling = (abs(uv_dv_scroll.z) > 0.00001 || abs(uv_dv_scroll.w) > 0.00001);
+    // Scroll + repeat (matches Wallpaper Engine scroll.vert + scroll.frag)
+    bool tiling = (abs(uv_dv_scroll.z) > 0.00001 || abs(uv_dv_scroll.w) > 0.00001
+        || abs(repeat_flags.x - 1.0) > 0.001 || abs(repeat_flags.y - 1.0) > 0.001);
     float2 suv = lu;
-    if (scrolling) {
-        suv = frac(lu * repeat_flags.xy + float2(uv_dv_scroll.z, uv_dv_scroll.w) * t);
+    if (tiling) {
+        float2 spd = uv_dv_scroll.zw * abs(uv_dv_scroll.zw);
+        suv = frac((lu + spd * t) * repeat_flags.xy);
     }
 
     float2 uv = uv_origin_du.xy + suv.x * uv_origin_du.zw + suv.y * uv_dv_scroll.xy;
-    float4 c = scrolling ? mainTex.Sample(sampWrap, uv) : mainTex.Sample(sampClamp, uv);
+    float4 c = tiling ? mainTex.Sample(sampWrap, uv) : mainTex.Sample(sampClamp, uv);
 
     // Chroma / colorkey cutout (matches Wallpaper Engine colorkey.frag L1 delta formula)
     if (extra_flags.y > 0.5) {
@@ -262,7 +267,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
         float tol = colorkey_params.w;
         float fuzz = max(extra_flags.x, 0.0);
         float blend = smoothstep(0.001, 0.002 + fuzz, delta - tol);
-        c.a *= blend;
+        c.a *= lerp(extra_flags2.x, 1.0, blend);
     }
 
     // Opacity mask
@@ -271,10 +276,26 @@ float4 PSMain(VSOut i) : SV_TARGET {
         c.a *= ma;
     }
 
+    // Rounded rectangle SDF mask (aspect-corrected circular corners)
+    if (rounded_params.z > 0.001) {
+        float asp = max(rounded_params.w, 0.01);
+        float max_dim_inv = asp <= 1.0 ? 1.0 : 1.0 / asp;
+        float lw_n = max_dim_inv;
+        float lh_n = asp * max_dim_inv;
+        float2 p = abs(i.local_uv - 0.5) * float2(lw_n, lh_n);
+        float2 hs = float2(lw_n, lh_n) * rounded_size.xy * 0.5;
+        float rad = saturate(rounded_params.x) * min(hs.x, hs.y);
+        float2 q = p - hs + rad;
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;
+        float aa = max(rounded_params.y * 0.002 + 0.0015, 0.0005);
+        float rm = 1.0 - smoothstep(-aa, 0.0001, d);
+        c.a *= lerp(1.0, rm, rounded_params.z);
+    }
+
     // Subtle godrays / shine highlight (strictly respects scene's raythreshold!)
     if (extra_flags.w > 0.001) {
         float lum = dot(c.rgb, float3(0.299, 0.587, 0.114));
-        float thr = clamp(xray_params.w > 0.0 ? 0.80 : abs(xray_params.w), 0.35, 0.96);
+        float thr = clamp(extra_flags2.y, 0.35, 0.96);
         float bright = smoothstep(thr, min(thr + 0.16, 1.0), lum);
         float ray = 0.5 + 0.5 * sin(lu.x * 8.0 - lu.y * 3.5 + t * 0.45);
         float beam = ray * ray * extra_flags.w * bright;
@@ -285,10 +306,10 @@ float4 PSMain(VSOut i) : SV_TARGET {
         c.rgb += beam * m * float3(1.0, 0.96, 0.88);
     }
 
-    // Interactive X-Ray reveal circle: blends xrayTex onto mainTex around desktop cursor
+    // Interactive X-Ray reveal circle: blends xrayTex onto mainTex around desktop cursor in layer-local UV space
     if (xray_params.z > 0.001) {
         float2 d = i.local_uv - xray_params.xy;
-        d.y *= center_aspect_time.z;
+        d.y *= max(rounded_params.w, 0.01);
         float dist = length(d);
         float reveal = 1.0 - smoothstep(xray_params.z, xray_params.z + max(xray_params.w, 0.01), dist);
         float4 xc = xrayTex.Sample(sampClamp, i.local_uv);
@@ -296,14 +317,22 @@ float4 PSMain(VSOut i) : SV_TARGET {
     }
 
     // Pulse alpha modulation
-    float a = c.a * color_alpha.w;
+    float a = saturate(c.a * color_alpha.w);
     if (extra_flags2.z > 0.001) {
         float p = lerp(extra_flags2.w, 1.0, 0.5 + 0.5 * sin(t * extra_flags2.z));
-        a *= p;
+        a = saturate(a * p);
     }
 
-    c.rgb *= color_alpha.rgb;
-    return float4(c.rgb, saturate(a));
+    c.rgb = saturate(c.rgb * color_alpha.rgb);
+    if (rounded_size.z > 1.5) {
+        // Multiply: dst * lerp(1, src, a)
+        return float4(lerp(float3(1.0, 1.0, 1.0), c.rgb, a), a);
+    }
+    if (rounded_size.z > 0.5) {
+        // Screen: dst + (src * a) * (1 - dst)
+        return float4(c.rgb * a, a);
+    }
+    return float4(c.rgb, a);
 }
 "#;
 
@@ -326,6 +355,8 @@ struct LayerCB {
     colorkey_params: [f32; 4],
     extra_flags: [f32; 4],
     extra_flags2: [f32; 4],
+    rounded_params: [f32; 4],
+    rounded_size: [f32; 4],
     xray_params: [f32; 4],
 }
 
@@ -360,7 +391,8 @@ struct GpuLayer {
     spin_speed: f32,
     pulse: Option<(f32, f32)>,
     godrays: Option<(f32, f32, bool)>,
-    colorkey: Option<([f32; 3], f32, f32)>,
+    colorkey: Option<([f32; 3], f32, f32, f32)>,
+    rounded_mask: Option<(f32, [f32; 2], f32, f32)>,
     xray: Option<(f32, f32)>,
 }
 
@@ -368,9 +400,18 @@ unsafe fn upload_rgba_srv(
     device: &ID3D11Device,
     tex: &DecodedTex,
 ) -> Result<ID3D11ShaderResourceView> {
+    let w = tex.width.max(1);
+    let h = tex.height.max(1);
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(E_FAIL)?;
+    if tex.rgba.len() < expected {
+        return Err(E_FAIL.into());
+    }
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: tex.width.max(1),
-        Height: tex.height.max(1),
+        Width: w,
+        Height: h,
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -385,7 +426,7 @@ unsafe fn upload_rgba_srv(
     };
     let init = D3D11_SUBRESOURCE_DATA {
         pSysMem: tex.rgba.as_ptr().cast(),
-        SysMemPitch: tex.width.max(1) * 4,
+        SysMemPitch: w * 4,
         SysMemSlicePitch: 0,
     };
     let mut t2d = None;
@@ -453,6 +494,7 @@ unsafe fn compile_shader(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
 
 pub struct SceneRenderer {
     d3d: D3dTarget,
+    hwnd: HWND,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     cb: ID3D11Buffer,
@@ -460,6 +502,8 @@ pub struct SceneRenderer {
     samp_wrap: ID3D11SamplerState,
     blend_alpha: ID3D11BlendState,
     blend_add: ID3D11BlendState,
+    blend_screen: ID3D11BlendState,
+    blend_multiply: ID3D11BlendState,
     blend_opaque: ID3D11BlendState,
     raster: ID3D11RasterizerState,
     white_srv: ID3D11ShaderResourceView,
@@ -554,6 +598,8 @@ impl SceneRenderer {
             };
         let blend_alpha = make_blend(true, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA)?;
         let blend_add = make_blend(true, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ONE)?;
+        let blend_screen = make_blend(true, D3D11_BLEND_INV_DEST_COLOR, D3D11_BLEND_ONE)?;
+        let blend_multiply = make_blend(true, D3D11_BLEND_ZERO, D3D11_BLEND_SRC_COLOR)?;
         let blend_opaque = make_blend(false, D3D11_BLEND_ONE, D3D11_BLEND_ZERO)?;
 
         let rd = D3D11_RASTERIZER_DESC {
@@ -602,6 +648,7 @@ impl SceneRenderer {
             let mut pulse = None;
             let mut godrays = None;
             let mut colorkey = None;
+            let mut rounded_mask = None;
             let mut xray = None;
 
             for fx in l.effects {
@@ -672,10 +719,18 @@ impl SceneRenderer {
                         color,
                         tolerance,
                         fuzz,
-                        ..
-                    } => colorkey = Some((color, tolerance, fuzz)),
+                        key_alpha,
+                    } => colorkey = Some((color, tolerance, fuzz, key_alpha)),
                     EffectSpec::OpacityMask { mask } => {
                         op_mask = upload_rgba_srv(&d3d.device, &mask).ok();
+                    }
+                    EffectSpec::RoundedMask {
+                        radius,
+                        size,
+                        softness,
+                        opacity,
+                    } => {
+                        rounded_mask = Some((radius, size, softness, opacity));
                     }
                     EffectSpec::XRay {
                         radius,
@@ -717,6 +772,7 @@ impl SceneRenderer {
                 pulse,
                 godrays,
                 colorkey,
+                rounded_mask,
                 xray,
             });
             // Note: CPU pixel buffer of `l.texture` is dropped here, keeping RAM very low!
@@ -729,6 +785,7 @@ impl SceneRenderer {
         let now = Instant::now();
         let mut renderer = Self {
             d3d,
+            hwnd,
             vs,
             ps,
             cb,
@@ -736,6 +793,8 @@ impl SceneRenderer {
             samp_wrap,
             blend_alpha,
             blend_add,
+            blend_screen,
+            blend_multiply,
             blend_opaque,
             raster,
             white_srv,
@@ -811,6 +870,7 @@ impl SceneRenderer {
         if self.parallax_enabled || self.has_xray {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_ok() {
+                let _ = ScreenToClient(self.hwnd, &mut pt);
                 let u = (pt.x as f32 / self.d3d.width.max(1) as f32).clamp(0.0, 1.0);
                 let v = (pt.y as f32 / self.d3d.height.max(1) as f32).clamp(0.0, 1.0);
                 self.mouse_uv = [u, v];
@@ -927,7 +987,7 @@ impl SceneRenderer {
             // Select active sprite frame if animated spritesheet
             let (u0, v0, du_x, du_y, dv_x, dv_y) =
                 if !layer.frames.is_empty() && layer.total_anim_sec > 0.0 {
-                    let mut rem = t % layer.total_anim_sec;
+                    let mut rem = t.max(0.0) % layer.total_anim_sec;
                     let mut chosen = &layer.frames[0];
                     for f in &layer.frames {
                         if rem <= f.frametime {
@@ -983,17 +1043,44 @@ impl SceneRenderer {
             } else {
                 (0.0, 1.0)
             };
-            let (ck_col, ck_tol, ck_fuzz, has_ck) = match layer.colorkey {
-                Some((c, tol, fz)) => (c, tol, fz, 1.0),
-                None => ([0.0, 0.0, 0.0], 0.0, 0.0, 0.0),
+            let (ck_col, ck_tol, ck_fuzz, ck_key_alpha, has_ck) = match layer.colorkey {
+                Some((c, tol, fz, ka)) => (c, tol, fz, ka, 1.0),
+                None => ([0.0, 0.0, 0.0], 0.0, 0.0, 0.0, 0.0),
             };
             let (godrays_int, godrays_thr, g_mask) = if fx {
                 layer.godrays.unwrap_or((0.0, 0.80, false))
             } else {
                 (0.0, 0.80, false)
             };
+            let hx_px = (hx[0] * sx_fit).hypot(hx[1] * sy_fit).max(1.0);
+            let hy_px = (hy[0] * sx_fit).hypot(hy[1] * sy_fit).max(1.0);
+            let layer_aspect = (hy_px / hx_px).max(0.01);
+            let (rm_rad, rm_size, rm_soft, rm_op) = match layer.rounded_mask {
+                Some((r, sz, sft, op)) => (r, sz, sft, op),
+                None => (0.0, [1.0, 1.0], 0.0, 0.0),
+            };
+            let ps_blend_mode = match layer.blend {
+                BlendMode::Screen => 1.0,
+                BlendMode::Multiply => 2.0,
+                _ => 0.0,
+            };
             let (xr_r, xr_f) = layer.xray.unwrap_or((0.0, 0.0));
-            let xr_w = if xr_r > 0.001 { xr_f } else { -godrays_thr };
+            let (xr_lu_x, xr_lu_y) = if xr_r > 0.001 {
+                let m_ndc_x = self.mouse_uv[0] * 2.0 - 1.0;
+                let m_ndc_y = 1.0 - self.mouse_uv[1] * 2.0;
+                let dx_n = m_ndc_x - cx_ndc;
+                let dy_n = m_ndc_y - cy_ndc;
+                let det_n = axes_ndc[0] * axes_ndc[3] - axes_ndc[1] * axes_ndc[2];
+                if det_n.abs() > 1e-6 {
+                    let clx = (dx_n * axes_ndc[3] - dy_n * axes_ndc[2]) / det_n;
+                    let cly = (axes_ndc[0] * dy_n - axes_ndc[1] * dx_n) / det_n;
+                    ((clx + 1.0) * 0.5, (1.0 - cly) * 0.5)
+                } else {
+                    (-10.0, -10.0)
+                }
+            } else {
+                (-10.0, -10.0)
+            };
             let cb_data = LayerCB {
                 center_aspect_time: [cx_ndc, cy_ndc, aspect_y_over_x, t],
                 axes_ndc,
@@ -1025,8 +1112,10 @@ impl SceneRenderer {
                     if layer.op_mask.is_some() { 1.0 } else { 0.0 },
                     godrays_int,
                 ],
-                extra_flags2: [0.0, 0.0, p_spd, p_min],
-                xray_params: [self.mouse_uv[0], self.mouse_uv[1], xr_r, xr_w],
+                extra_flags2: [ck_key_alpha, godrays_thr, p_spd, p_min],
+                rounded_params: [rm_rad, rm_soft, rm_op, layer_aspect],
+                rounded_size: [rm_size[0], rm_size[1], ps_blend_mode, 0.0],
+                xray_params: [xr_lu_x, xr_lu_y, xr_r, xr_f],
             };
 
             ctx.UpdateSubresource(
@@ -1040,9 +1129,12 @@ impl SceneRenderer {
 
             let bs = match layer.blend {
                 BlendMode::Additive => &self.blend_add,
+                BlendMode::Screen => &self.blend_screen,
+                BlendMode::Multiply => &self.blend_multiply,
                 BlendMode::Normal
                     if has_ck < 0.5
                         && layer.op_mask.is_none()
+                        && layer.rounded_mask.is_none()
                         && layer.xray.is_none()
                         && layer.alpha >= 0.99 =>
                 {

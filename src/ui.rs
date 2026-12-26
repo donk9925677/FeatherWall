@@ -375,6 +375,7 @@ pub struct App {
     tracking_mouse: bool,
     dragging_vol: bool,
     gpu: Option<Gpu>,
+    tray_hicon: HICON,
     size_changed: bool,
     last_size: (i32, i32),
     last_search: Option<RECT>,
@@ -454,7 +455,7 @@ impl App {
         let ps = self.page_size();
         self.index / ps * ps
     }
-    unsafe fn new(window: HWND, probe: bool, settings: Settings) -> Result<Self> {
+    unsafe fn new(window: HWND, probe: bool, settings: Settings, tray_hicon: HICON) -> Result<Self> {
         let dpi = dpi::window_dpi(window);
         let refresh_hz = theme::display_refresh_hz();
         let sys_anim = theme::system_animations_enabled();
@@ -601,6 +602,7 @@ impl App {
             tracking_mouse: false,
             dragging_vol: false,
             gpu: None,
+            tray_hicon,
             size_changed: true,
             last_size: (0, 0),
             last_search: None,
@@ -1461,17 +1463,23 @@ pub unsafe fn run(test: Option<&str>) -> Result<i32> {
     let init_pal = theme::palette(initial_settings.theme, initial_settings.accent);
     let bg_brush = CreateSolidBrush(theme::colorref(init_pal.bg));
 
+    let app_icons = crate::icons::AppIcons::create();
+    let fallback_icon = LoadIconW(None, IDI_APPLICATION)?;
+    let big_icon = app_icons.as_ref().map_or(fallback_icon, |i| i.big);
+    let small_icon = app_icons.as_ref().map_or(fallback_icon, |i| i.small);
     let inst = HINSTANCE(GetModuleHandleW(None)?.0);
-    let wc = WNDCLASSW {
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(proc),
         hInstance: inst,
         lpszClassName: class,
         hbrBackground: bg_brush,
         hCursor: LoadCursorW(None, IDC_ARROW)?,
-        hIcon: LoadIconW(None, IDI_APPLICATION)?,
+        hIcon: big_icon,
+        hIconSm: small_icon,
         ..Default::default()
     };
-    if RegisterClassW(&wc) == 0 {
+    if RegisterClassExW(&wc) == 0 {
         let _ = DeleteObject(bg_brush);
         return Err(windows::core::Error::from_win32());
     }
@@ -1488,7 +1496,7 @@ pub unsafe fn run(test: Option<&str>) -> Result<i32> {
     let hwnd = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP,
         class,
-        w!("轻幕 0.8.1  ·  FeatherWall"),
+        w!("轻幕 0.8.3  ·  FeatherWall"),
         style,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -1499,6 +1507,8 @@ pub unsafe fn run(test: Option<&str>) -> Result<i32> {
         inst,
         None,
     )?;
+    SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big_icon.0 as isize));
+    SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(small_icon.0 as isize));
 
     // 2. Cloak window in DWM BEFORE showing so Windows never exposes an unpainted white bitmap!
     if test.is_none() {
@@ -1510,7 +1520,7 @@ pub unsafe fn run(test: Option<&str>) -> Result<i32> {
         );
     }
 
-    let mut app = App::new(hwnd, test.is_some(), initial_settings)?;
+    let mut app = App::new(hwnd, test.is_some(), initial_settings, small_icon)?;
     app.prefs = scroll_test;
     if let Some(mode) = test {
         probe(&mut app, mode)?;
@@ -1595,6 +1605,7 @@ pub unsafe fn run(test: Option<&str>) -> Result<i32> {
     }
     STATE.with(|cell| cell.take());
     let _ = DeleteObject(bg_brush);
+    drop(app_icons);
     Ok(msg.wParam.0 as i32)
 }
 
@@ -1675,7 +1686,7 @@ fn smoke() {
             None,
         )
         .unwrap();
-        let mut app = App::new(hwnd, true, Settings::default()).unwrap();
+        let mut app = App::new(hwnd, true, Settings::default(), HICON::default()).unwrap();
         assert_eq!(app.indices.len(), app.items.len());
         let failed = PathBuf::from("missing-preview");
         let gen = app.thumb_gen.load(Ordering::Acquire);

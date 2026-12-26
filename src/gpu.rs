@@ -1,4 +1,5 @@
 //! Event-driven retained UI. DWM samples finite animation curves, never the HWND message timer.
+use crate::icons::{Icon, PathCmd, Prim};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -63,6 +64,7 @@ impl R {
 enum Op {
     Box(R, f32, u32, f32),
     Text(R, String, u32, i32, u8),
+    Icon(R, Icon, u32, i32),
     Image(R, Image, f32, bool),
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -120,8 +122,8 @@ impl Layer {
     pub fn text(&mut self, r: R, t: impl Into<String>, c: u32, size: i32, style: u8) {
         self.ops.push(Op::Text(r, t.into(), c, size, style))
     }
-    pub fn icon(&mut self, r: R, t: char, c: u32, size: i32) {
-        self.text(r, t, c, size, 6)
+    pub fn icon(&mut self, r: R, icon: Icon, c: u32, size: i32) {
+        self.ops.push(Op::Icon(r, icon, c, size))
     }
     pub fn image(&mut self, r: R, i: &Image, rad: f32, contain: bool) {
         self.ops.push(Op::Image(r, i.clone(), rad, contain))
@@ -155,6 +157,8 @@ fn transform(s: f32, x: f32, y: f32) -> Matrix3x2 {
 }
 
 struct Resources {
+    d2d: ID2D1Factory,
+    stroke_round: ID2D1StrokeStyle,
     dw: IDWriteFactory,
     formats: HashMap<(i32, u8), IDWriteTextFormat>,
     images: HashMap<usize, (Image, ID2D1Bitmap, u64)>,
@@ -163,14 +167,8 @@ struct Resources {
 impl Resources {
     unsafe fn format(&mut self, size: i32, style: u8) -> Result<&IDWriteTextFormat> {
         if let std::collections::hash_map::Entry::Vacant(e) = self.formats.entry((size, style)) {
-            let icon = style & 4 != 0;
-            let face = if icon {
-                w!("Segoe Fluent Icons")
-            } else {
-                w!("Microsoft YaHei UI")
-            };
             let f = self.dw.CreateTextFormat(
-                face,
+                w!("Microsoft YaHei UI"),
                 None,
                 if style & 1 != 0 {
                     DWRITE_FONT_WEIGHT_SEMI_BOLD
@@ -187,19 +185,177 @@ impl Resources {
             if style & 2 != 0 {
                 f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
-            if !icon {
-                let sign = self.dw.CreateEllipsisTrimmingSign(&f)?;
-                f.SetTrimming(
-                    &DWRITE_TRIMMING {
-                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                        ..Default::default()
-                    },
-                    &sign,
-                )?;
-            }
+            let sign = self.dw.CreateEllipsisTrimmingSign(&f)?;
+            f.SetTrimming(
+                &DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                },
+                &sign,
+            )?;
             e.insert(f);
         }
         Ok(&self.formats[&(size, style)])
+    }
+    unsafe fn draw_icon(
+        &self,
+        dc: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        r: R,
+        icon: Icon,
+        size: i32,
+    ) -> Result<()> {
+        if r.2 <= 0. || r.3 <= 0. {
+            return Ok(());
+        }
+        let draw_size = (size.max(8) as f32).min((r.2.min(r.3) - 2.).max(1.));
+        let k = draw_size / 24.;
+        let sw = (1.45 * 24. / draw_size).clamp(1.65, 2.35);
+        let cx = r.0 + r.2 * 0.5;
+        let cy = r.1 + r.3 * 0.5;
+        let local = transform(k, cx - 12. * k, cy - 12. * k);
+        let mut prev = Matrix3x2::default();
+        dc.GetTransform(&mut prev);
+        let combined = Matrix3x2 {
+            M11: local.M11 * prev.M11 + local.M12 * prev.M21,
+            M12: local.M11 * prev.M12 + local.M12 * prev.M22,
+            M21: local.M21 * prev.M11 + local.M22 * prev.M21,
+            M22: local.M21 * prev.M12 + local.M22 * prev.M22,
+            M31: local.M31 * prev.M11 + local.M32 * prev.M21 + prev.M31,
+            M32: local.M31 * prev.M12 + local.M32 * prev.M22 + prev.M32,
+        };
+        dc.SetTransform(&combined);
+        let result: Result<()> = (|| {
+            for &prim in icon.primitives() {
+                match prim {
+                    Prim::Line(x0, y0, x1, y1) => dc.DrawLine(
+                        D2D_POINT_2F { x: x0, y: y0 },
+                        D2D_POINT_2F { x: x1, y: y1 },
+                        brush,
+                        sw,
+                        &self.stroke_round,
+                    ),
+                    Prim::Rect {
+                        x,
+                        y,
+                        w,
+                        h,
+                        r,
+                        fill,
+                    } => {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: x,
+                                top: y,
+                                right: x + w,
+                                bottom: y + h,
+                            },
+                            radiusX: r,
+                            radiusY: r,
+                        };
+                        if fill {
+                            dc.FillRoundedRectangle(&rr, brush);
+                        } else {
+                            dc.DrawRoundedRectangle(&rr, brush, sw, &self.stroke_round);
+                        }
+                    }
+                    Prim::Circle { cx, cy, r, fill } => {
+                        let e = D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: r,
+                            radiusY: r,
+                        };
+                        if fill {
+                            dc.FillEllipse(&e, brush);
+                        } else {
+                            dc.DrawEllipse(&e, brush, sw, &self.stroke_round);
+                        }
+                    }
+                    Prim::Poly { pts, closed, fill } => {
+                        if let Some(&(sx, sy)) = pts.first() {
+                            let geom = self.d2d.CreatePathGeometry()?;
+                            let sink = geom.Open()?;
+                            let begin = if fill {
+                                D2D1_FIGURE_BEGIN_FILLED
+                            } else {
+                                D2D1_FIGURE_BEGIN_HOLLOW
+                            };
+                            sink.BeginFigure(D2D_POINT_2F { x: sx, y: sy }, begin);
+                            let rest: Vec<D2D_POINT_2F> =
+                                pts[1..].iter().map(|&(x, y)| D2D_POINT_2F { x, y }).collect();
+                            if !rest.is_empty() {
+                                sink.AddLines(&rest);
+                            }
+                            sink.EndFigure(if closed {
+                                D2D1_FIGURE_END_CLOSED
+                            } else {
+                                D2D1_FIGURE_END_OPEN
+                            });
+                            sink.Close()?;
+                            if fill {
+                                dc.FillGeometry(&geom, brush, None);
+                            } else {
+                                dc.DrawGeometry(&geom, brush, sw, &self.stroke_round);
+                            }
+                        }
+                    }
+                    Prim::Path { cmds, fill } => {
+                        let geom = self.d2d.CreatePathGeometry()?;
+                        let sink = geom.Open()?;
+                        let begin = if fill {
+                            D2D1_FIGURE_BEGIN_FILLED
+                        } else {
+                            D2D1_FIGURE_BEGIN_HOLLOW
+                        };
+                        let mut open = false;
+                        for &cmd in cmds {
+                            match cmd {
+                                PathCmd::Move(x, y) => {
+                                    if open {
+                                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                                    }
+                                    sink.BeginFigure(D2D_POINT_2F { x, y }, begin);
+                                    open = true;
+                                }
+                                PathCmd::Line(x, y) if open => {
+                                    sink.AddLine(D2D_POINT_2F { x, y });
+                                }
+                                PathCmd::Quad(cx, cy, x, y) if open => {
+                                    sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                                        point1: D2D_POINT_2F { x: cx, y: cy },
+                                        point2: D2D_POINT_2F { x, y },
+                                    });
+                                }
+                                PathCmd::Cubic(c1x, c1y, c2x, c2y, x, y) if open => {
+                                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                        point1: D2D_POINT_2F { x: c1x, y: c1y },
+                                        point2: D2D_POINT_2F { x: c2x, y: c2y },
+                                        point3: D2D_POINT_2F { x, y },
+                                    });
+                                }
+                                PathCmd::Close if open => {
+                                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                                    open = false;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if open {
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        }
+                        sink.Close()?;
+                        if fill {
+                            dc.FillGeometry(&geom, brush, None);
+                        } else {
+                            dc.DrawGeometry(&geom, brush, sw, &self.stroke_round);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        dc.SetTransform(&prev);
+        result
     }
     unsafe fn image(&mut self, dc: &ID2D1RenderTarget, i: &Image) -> Result<ID2D1Bitmap> {
         if let Some((_, b, last)) = self.images.get_mut(&i.id()) {
@@ -267,6 +423,10 @@ impl Resources {
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
+                }
+                Op::Icon(r, icon, c, size) => {
+                    brush.SetColor(&color(*c));
+                    self.draw_icon(dc, &brush, *r, *icon, *size)?;
                 }
                 Op::Image(r, i, rad, fit) => {
                     if r.2 <= 0. || r.3 <= 0. {
@@ -521,6 +681,18 @@ impl Gpu {
         }
         let dx: IDXGIDevice = d.ok_or(E_FAIL)?.cast()?;
         let d2 = D2D1CreateDevice(&dx, None)?;
+        let d2d: ID2D1Factory = d2.GetFactory()?;
+        let stroke_round = d2d.CreateStrokeStyle(
+            &D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 2.,
+                ..Default::default()
+            },
+            None,
+        )?;
         let dev: IDCompositionDesktopDevice = DCompositionCreateDevice2(&d2)?;
         let target = dev.CreateTargetForHwnd(hwnd, false)?;
         let root = dev.CreateVisual()?;
@@ -535,6 +707,8 @@ impl Gpu {
             hardware,
             draws: 0,
             resources: Resources {
+                d2d,
+                stroke_round,
                 dw: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
                 formats: HashMap::new(),
                 images: HashMap::new(),
@@ -796,6 +970,7 @@ fn native_surface() {
         for x in [1., 60., 24.] {
             let mut item = Layer::new(4, R(x, 20., 120., 90.));
             item.fill(R(0., 0., 120., 90.), 12., 0xff394ff0);
+            item.icon(R(6., 4., 26., 26.), Icon::Layers, 0xffffffff, 18);
             item.text(R(0., 0., 120., 30.), "轻幕", 0xffffffff, 14, 3);
             item.image(R(12., 36., 96., 40.), &img, 8., false);
             gpu.present(vec![item], true, false)

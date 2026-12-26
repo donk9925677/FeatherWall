@@ -19,6 +19,45 @@ fn at(r: R, x: f32, y: f32, w: f32, h: f32) -> R {
 fn local(r: R) -> R {
     R(0., 0., r.2, r.3)
 }
+const PREFS_ORIGIN_Y: f32 = 94.;
+const PREFS_VAULT_Y: f32 = 1086.;
+const PREFS_VAULT_H: f32 = 78.;
+const PREFS_SOURCES_TITLE_Y: f32 = 1176.;
+const PREFS_SOURCES_TITLE_H: f32 = 42.;
+const PREFS_SOURCE_ROW_Y: f32 = 1230.;
+const PREFS_SOURCE_ROW_STEP: f32 = 53.;
+const PREFS_SOURCE_ROW_H: f32 = 48.;
+const PREFS_BOTTOM_PAD: f32 = 28.;
+
+fn prefs_content_height(source_count: usize) -> f32 {
+    if source_count == 0 {
+        PREFS_SOURCES_TITLE_Y + PREFS_SOURCES_TITLE_H
+    } else {
+        PREFS_SOURCE_ROW_Y
+            + (source_count - 1) as f32 * PREFS_SOURCE_ROW_STEP
+            + PREFS_SOURCE_ROW_H
+    }
+}
+
+fn prefs_scroll_metrics(source_count: usize, viewport_h_dip: f32) -> (f32, i32) {
+    let total = PREFS_ORIGIN_Y + prefs_content_height(source_count) + PREFS_BOTTOM_PAD;
+    let max_scroll = (total - viewport_h_dip).max(0.).ceil() as i32;
+    (total, max_scroll)
+}
+
+fn prefs_scrollbar_rect(w: f32, h: f32, total: f32, scroll: i32, max_scroll: i32) -> Option<R> {
+    if max_scroll <= 0 {
+        return None;
+    }
+    let header_h = PREFS_TOP as f32;
+    let track_h = (h - header_h).max(1.);
+    let scrollable_h = (total - header_h).max(track_h);
+    let thumb_h = (track_h * track_h / scrollable_h).clamp(28., track_h);
+    let ratio = (scroll as f32 / max_scroll as f32).clamp(0., 1.);
+    let thumb_y = header_h + (track_h - thumb_h) * ratio;
+    Some(R(w - 10., thumb_y, 5., thumb_h))
+}
+
 impl App {
     fn device_rect(&self, r: R) -> RECT {
         let s = self.dpi as f32 / 96.;
@@ -100,7 +139,7 @@ impl App {
             }
             l.icon(
                 q,
-                ic.glyph(),
+                ic,
                 if ic == Icon::HeartFilled {
                     0xfff24b74
                 } else {
@@ -277,7 +316,7 @@ impl App {
             } else {
                 text.icon(
                     R(8., dy, 34., bh),
-                    icon.glyph(),
+                    icon,
                     if selected { p.accent } else { fg },
                     16,
                 );
@@ -296,7 +335,7 @@ impl App {
             let mut empty = Layer::new(90, grid);
             empty.icon(
                 R(0., gh - 42., grid.2, 42.),
-                Icon::Search.glyph(),
+                Icon::Search,
                 p.muted,
                 28,
             );
@@ -365,7 +404,29 @@ impl App {
                 } else if matches!(item.isolation, Isolation::Blocked(_)) {
                     l.text(image, "安全限制", p.muted, 12, 2);
                 } else if missing {
-                    l.text(image, "暂无预览", p.muted, 12, 2);
+                    let fallback_icon = match &item.source {
+                        Some(MediaSource::Video(_)) => Icon::Video,
+                        Some(MediaSource::Scene { .. }) => Icon::Scene,
+                        Some(MediaSource::Web { .. }) => Icon::Web,
+                        _ => Icon::Photo,
+                    };
+                    if image.3 >= 72. {
+                        l.icon(
+                            R(image.0, image.1 + image.3 * 0.5 - 26., image.2, 26.),
+                            fallback_icon,
+                            p.muted,
+                            22,
+                        );
+                        l.text(
+                            R(image.0, image.1 + image.3 * 0.5 + 4., image.2, 22.),
+                            "暂无预览",
+                            p.muted,
+                            12,
+                            2,
+                        );
+                    } else {
+                        l.text(image, "暂无预览", p.muted, 12, 2);
+                    }
                 }
             }
             let tag = R(18., 16., 52., 21.);
@@ -376,7 +437,7 @@ impl App {
                 l.fill(R(cw - 28., 15., 26., 26.), 13., 0xa7111111);
                 l.icon(
                     R(cw - 28., 15., 26., 26.),
-                    Icon::HeartFilled.glyph(),
+                    Icon::HeartFilled,
                     0xffff6689,
                     14,
                 );
@@ -469,7 +530,7 @@ impl App {
         );
         preview.icon(
             R(w - 62., picbox.1 + picbox.3 - 36., 30., 28.),
-            Icon::Expand.glyph(),
+            Icon::Expand,
             WHITE,
             15,
         );
@@ -678,10 +739,10 @@ impl App {
         let p = self.pal();
         let width = (w - 100.).min(900.);
         let x = (w - width) / 2.;
-        let full = 1290. + self.settings.sources.len() as f32 * 53.;
-        self.prefs_max_scroll = (full - h).max(0.) as i32;
+        let (full, max_scroll) = prefs_scroll_metrics(self.settings.sources.len(), h);
+        self.prefs_max_scroll = max_scroll;
         self.prefs_scroll = self.prefs_scroll.clamp(0, self.prefs_max_scroll);
-        let y = 94. - self.prefs_scroll as f32;
+        let y = PREFS_ORIGIN_Y - self.prefs_scroll as f32;
         let mut page = Layer::new(PREFS_PAGE, R(x, y, width, 1072.));
         page.entry = Entry::Up;
         page.bounce = self.edge;
@@ -829,7 +890,7 @@ impl App {
             if self.hot(a) {
                 labels.fill(R(7., sy, width - 14., 56.), 12., p.panel_hover);
             }
-            labels.icon(R(14., sy, 38., 55.), icon.glyph(), p.muted, 18);
+            labels.icon(R(14., sy, 38., 55.), icon, p.muted, 18);
             labels.text(R(60., sy + 5., width - 170., 25.), label, p.ink, 14, 1);
             labels.text(R(60., sy + 29., width - 170., 21.), sub, p.muted, 12, 0);
             let track = R(width - 74., sy + 16., 44., 25.);
@@ -864,7 +925,7 @@ impl App {
         }
         out.push(labels);
         out.extend(knobs);
-        let mut vault = Layer::new(572, R(x, y + 1086., width, 78.));
+        let mut vault = Layer::new(572, R(x, y + PREFS_VAULT_Y, width, PREFS_VAULT_H));
         vault.fill(local(vault.bounds), 14., p.panel);
         vault.text(
             R(16., 6., width - 236., 25.),
@@ -896,7 +957,10 @@ impl App {
             true,
         );
         out.push(vault);
-        let mut title = Layer::new(570, R(x, y + 1176., width, 42.));
+        let mut title = Layer::new(
+            570,
+            R(x, y + PREFS_SOURCES_TITLE_Y, width, PREFS_SOURCES_TITLE_H),
+        );
         title.text(R(0., 0., 205., 42.), "自定义来源", p.ink, 15, 1);
         self.button(
             &mut title,
@@ -909,11 +973,11 @@ impl App {
         );
         out.push(title);
         for n in 0..self.settings.sources.len() {
-            let top = y + 1230. + n as f32 * 53.;
+            let top = y + PREFS_SOURCE_ROW_Y + n as f32 * PREFS_SOURCE_ROW_STEP;
             if top < -300. || top > h + 384. {
                 continue;
             }
-            let mut row = Layer::new(1000 + n as u32, R(x, top, width, 48.));
+            let mut row = Layer::new(1000 + n as u32, R(x, top, width, PREFS_SOURCE_ROW_H));
             row.fill(local(row.bounds), 10., p.panel);
             row.text(
                 R(16., 0., width - 90., 48.),
@@ -961,17 +1025,11 @@ impl App {
             2,
         );
         out.push(header);
-        let mut scroll = Layer::new(
-            591,
-            R(
-                w - 10.,
-                84. + (h - 84.) * self.prefs_scroll as f32 / full,
-                5.,
-                (h - 84.) * h / full,
-            ),
-        );
-        scroll.fill(local(scroll.bounds), 3., p.border_hover);
-        out.push(scroll);
+        if let Some(track) = prefs_scrollbar_rect(w, h, full, self.prefs_scroll, max_scroll) {
+            let mut scroll = Layer::new(591, track);
+            scroll.fill(local(scroll.bounds), 3., p.border_hover);
+            out.push(scroll);
+        }
     }
     pub(super) unsafe fn view(&mut self) -> Vec<Layer> {
         let p = self.pal();
@@ -994,7 +1052,7 @@ impl App {
         let side = gallery && self.settings.gallery_drawer;
         self.navigation(&mut out, w, h, gallery);
         let mut header = Layer::new(5, R(0., 0., w, 76.));
-        header.icon(R(18., 17., 38., 38.), Icon::Layers.glyph(), p.accent, 25);
+        header.icon(R(18., 17., 38., 38.), Icon::Layers, p.accent, 25);
         header.text(R(60., 14., 102., 44.), "轻幕", p.ink, 21, 1);
         let mut right = w - 21.;
         for (a, icon) in [
@@ -1047,7 +1105,7 @@ impl App {
             },
             1.,
         );
-        meta.icon(R(4., search.1, 32., 36.), Icon::Search.glyph(), p.muted, 15);
+        meta.icon(R(4., search.1, 32., 36.), Icon::Search, p.muted, 15);
         let editing = self.search_focused && !self.large;
         self.target(R(left, top + search.1, search.2, 36.), Action::Search, true);
         if !editing {
@@ -1176,5 +1234,51 @@ impl App {
             out.push(close);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefs_scroll_reaches_bottom_across_sizes_and_sources() {
+        for sources in [0usize, 1, 2, 5, 20, 100] {
+            for h in [680.0f32, 750.0, 776.0, 776.4, 800.0, 900.0, 1080.0, 1440.0, 2160.0] {
+                let (total, max_scroll) = prefs_scroll_metrics(sources, h);
+                let y = PREFS_ORIGIN_Y - max_scroll as f32;
+                let bottom_edge = y + prefs_content_height(sources);
+                if max_scroll > 0 {
+                    assert!(
+                        bottom_edge <= h - PREFS_BOTTOM_PAD + 0.01,
+                        "sources={sources} h={h}: bottom {bottom_edge} clipped past {}",
+                        h - PREFS_BOTTOM_PAD
+                    );
+                    assert!(
+                        bottom_edge >= h - PREFS_BOTTOM_PAD - 1.0,
+                        "sources={sources} h={h}: excess gap bottom={bottom_edge} h={h}"
+                    );
+                    let top_thumb = prefs_scrollbar_rect(1280., h, total, 0, max_scroll).unwrap();
+                    let mid_thumb =
+                        prefs_scrollbar_rect(1280., h, total, max_scroll / 2, max_scroll).unwrap();
+                    let bot_thumb =
+                        prefs_scrollbar_rect(1280., h, total, max_scroll, max_scroll).unwrap();
+                    assert!((top_thumb.1 - PREFS_TOP as f32).abs() < 0.01);
+                    assert!(mid_thumb.1 >= top_thumb.1 && mid_thumb.1 <= bot_thumb.1);
+                    assert!(
+                        (bot_thumb.1 + bot_thumb.3 - h).abs() < 0.05,
+                        "sources={sources} h={h}: thumb bottom {} != {h}",
+                        bot_thumb.1 + bot_thumb.3
+                    );
+                    assert!(bot_thumb.3 >= 28. && bot_thumb.3 <= h - PREFS_TOP as f32);
+                } else {
+                    assert!(
+                        bottom_edge + PREFS_BOTTOM_PAD <= h + 0.01,
+                        "sources={sources} h={h}: content overflows with max_scroll=0"
+                    );
+                    assert!(prefs_scrollbar_rect(1280., h, total, 0, max_scroll).is_none());
+                }
+            }
+        }
     }
 }

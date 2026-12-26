@@ -907,19 +907,26 @@ impl App {
     }
 
     pub(super) unsafe fn tray_icon(&mut self, add: bool) {
+        let icon = if !self.tray_hicon.0.is_null() {
+            self.tray_hicon
+        } else {
+            LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+        };
         let mut data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.window,
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: TRAY,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: icon,
             ..Default::default()
         };
+        let tip_cap = data.szTip.len().saturating_sub(1);
         for (slot, ch) in data
             .szTip
             .iter_mut()
-            .zip("轻幕 0.8.1 · 双击打开，右键控制".encode_utf16())
+            .take(tip_cap)
+            .zip("轻幕 0.8.3 · 双击打开，右键控制".encode_utf16())
         {
             *slot = ch;
         }

@@ -97,22 +97,26 @@ pub fn lz4_decompress(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String
                 }
                 let add = src[ip] as usize;
                 ip += 1;
-                lit_len += add;
+                lit_len = lit_len.checked_add(add).ok_or("LZ4 字面量长度溢出")?;
                 if add != 255 {
                     break;
                 }
             }
         }
-        if ip + lit_len > src_len {
+        let lit_end = ip.checked_add(lit_len).ok_or("LZ4 字面量偏移溢出")?;
+        if lit_end > src_len {
             return Err("LZ4 字面量数据越界".into());
         }
-        dst.extend_from_slice(&src[ip..ip + lit_len]);
-        ip += lit_len;
+        if dst.len().checked_add(lit_len).is_none_or(|n| n > expected_len.saturating_add(64)) {
+            return Err("LZ4 解压长度超过预期".into());
+        }
+        dst.extend_from_slice(&src[ip..lit_end]);
+        ip = lit_end;
 
         if ip >= src_len {
             break;
         }
-        if ip + 2 > src_len {
+        if ip.checked_add(2).is_none_or(|n| n > src_len) {
             return Err("LZ4 偏移量越界".into());
         }
         let offset = (src[ip] as usize) | ((src[ip + 1] as usize) << 8);
@@ -129,13 +133,17 @@ pub fn lz4_decompress(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String
                 }
                 let add = src[ip] as usize;
                 ip += 1;
-                match_len += add;
+                match_len = match_len.checked_add(add).ok_or("LZ4 匹配长度溢出")?;
                 if add != 255 {
                     break;
                 }
             }
         }
-        if dst.len() + match_len > expected_len + 64 {
+        if dst
+            .len()
+            .checked_add(match_len)
+            .is_none_or(|n| n > expected_len.saturating_add(64))
+        {
             return Err("LZ4 解压长度超过预期".into());
         }
         let mut match_pos = dst.len() - offset;
@@ -225,6 +233,68 @@ fn decode_dxt1(data: &[u8], w: u32, h: u32) -> Vec<u8> {
                     out[dst..dst + 4].copy_from_slice(&palette[idx]);
                 }
             }
+        }
+    }
+    out
+}
+
+/// Pure-Rust DXT3 (BC2) block decoder -> RGBA8.
+fn decode_dxt3(data: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    let bx = w.div_ceil(4) as usize;
+    let by = h.div_ceil(4) as usize;
+    let mut off = 0usize;
+    for y in 0..by {
+        for x in 0..bx {
+            if off + 16 > data.len() {
+                return out;
+            }
+            let c0 = u16::from_le_bytes([data[off + 8], data[off + 9]]);
+            let c1 = u16::from_le_bytes([data[off + 10], data[off + 11]]);
+            let cbits = u32::from_le_bytes([
+                data[off + 12],
+                data[off + 13],
+                data[off + 14],
+                data[off + 15],
+            ]);
+            let (r0, g0, b0) = rgb565(c0);
+            let (r1, g1, b1) = rgb565(c1);
+            let colors: [[u8; 3]; 4] = [
+                [r0, g0, b0],
+                [r1, g1, b1],
+                [
+                    ((2 * r0 as u16 + r1 as u16 + 1) / 3) as u8,
+                    ((2 * g0 as u16 + g1 as u16 + 1) / 3) as u8,
+                    ((2 * b0 as u16 + b1 as u16 + 1) / 3) as u8,
+                ],
+                [
+                    ((r0 as u16 + 2 * r1 as u16 + 1) / 3) as u8,
+                    ((g0 as u16 + 2 * g1 as u16 + 1) / 3) as u8,
+                    ((b0 as u16 + 2 * b1 as u16 + 1) / 3) as u8,
+                ],
+            ];
+            for py in 0..4usize {
+                let dy = y * 4 + py;
+                if dy >= h as usize {
+                    continue;
+                }
+                for px in 0..4usize {
+                    let dx = x * 4 + px;
+                    if dx >= w as usize {
+                        continue;
+                    }
+                    let pix = py * 4 + px;
+                    let ab = data[off + pix / 2];
+                    let a4 = if (pix & 1) == 0 { ab & 0x0f } else { ab >> 4 };
+                    let cidx = ((cbits >> (2 * pix)) & 3) as usize;
+                    let dst = (dy * w as usize + dx) * 4;
+                    out[dst] = colors[cidx][0];
+                    out[dst + 1] = colors[cidx][1];
+                    out[dst + 2] = colors[cidx][2];
+                    out[dst + 3] = (a4 << 4) | a4;
+                }
+            }
+            off += 16;
         }
     }
     out
@@ -464,6 +534,9 @@ pub unsafe fn decode_tex(data: &[u8]) -> Result<DecodedTex, String> {
             let raw = cur.read_bytes(byte_count)?;
 
             if img_idx == 0 && mip_idx == 0 {
+                if freeimage_fmt == -1 && (mw == 0 || mh == 0 || mw > 16384 || mh > 16384) {
+                    return Err(format!("TEX 尺寸异常: {mw}x{mh}"));
+                }
                 let bytes = if lz4_flag == 1 && decomp_size > 0 {
                     lz4_decompress(raw, decomp_size)?
                 } else {
@@ -480,6 +553,8 @@ pub unsafe fn decode_tex(data: &[u8]) -> Result<DecodedTex, String> {
     let mut gif_width = 0u32;
     let mut gif_height = 0u32;
     let mut frames = Vec::new();
+    let mut frames_page0 = Vec::new();
+    let mut has_other_page = false;
     let is_gif = (flags & 4) != 0;
     if is_gif && cur.remaining() >= 13 {
         if let Ok(magic4) = cur.read_cstr(16) {
@@ -492,7 +567,7 @@ pub unsafe fn decode_tex(data: &[u8]) -> Result<DecodedTex, String> {
                     }
                     let count = fc.min(4096);
                     for _ in 0..count {
-                        let Ok(_image_id) = cur.read_i32() else { break };
+                        let Ok(image_id) = cur.read_i32() else { break };
                         let Ok(frametime) = cur.read_f32() else { break };
                         let (x, y, wx, wy, hx, hy) = if sver >= 2 {
                             let Ok(x) = cur.read_f32() else { break };
@@ -511,42 +586,62 @@ pub unsafe fn decode_tex(data: &[u8]) -> Result<DecodedTex, String> {
                             let Ok(hy) = cur.read_i32() else { break };
                             (x as f32, y as f32, wx as f32, wy as f32, hx as f32, hy as f32)
                         };
-                        frames.push(SpriteFrame {
-                            frametime: if frametime > 0.005 { frametime } else { 0.1 },
+                        let frame = SpriteFrame {
+                            frametime: if frametime.is_finite() && frametime > 0.005 {
+                                frametime
+                            } else {
+                                0.1
+                            },
                             x,
                             y,
                             width_x: wx,
                             width_y: wy,
                             height_x: hx,
                             height_y: hy,
-                        });
+                        };
+                        if image_id == 0 {
+                            frames_page0.push(frame.clone());
+                        } else {
+                            has_other_page = true;
+                        }
+                        frames.push(frame);
                     }
                 }
             }
         }
     }
+    // Since we only decode image_id 0, keep only frames referencing image 0 on multi-page sheets.
+    if has_other_page && !frames_page0.is_empty() {
+        frames = frames_page0;
+    }
 
     let (dec_w, dec_h, mut rgba) = if freeimage_fmt != -1 {
         decode_image_bytes_rgba(&payload)?
     } else {
+        let count = (mw as usize)
+            .checked_mul(mh as usize)
+            .ok_or("TEX 像素数量溢出")?;
+        let expected_rgba = count.checked_mul(4).ok_or("TEX 缓冲尺寸溢出")?;
+        if expected_rgba > 256 * 1024 * 1024 {
+            return Err(format!("TEX 解码缓冲过大: {mw}x{mh}"));
+        }
         match format {
             0 => {
                 // RGBA8888
-                let expected = (mw as usize) * (mh as usize) * 4;
                 let mut v = payload;
-                if v.len() < expected {
-                    v.resize(expected, 255);
+                if v.len() < expected_rgba {
+                    v.resize(expected_rgba, 255);
                 } else {
-                    v.truncate(expected);
+                    v.truncate(expected_rgba);
                 }
                 (mw, mh, v)
             }
             4 => (mw, mh, decode_dxt5(&payload, mw, mh)),
+            6 => (mw, mh, decode_dxt3(&payload, mw, mh)),
             7 => (mw, mh, decode_dxt1(&payload, mw, mh)),
             8 => {
                 // RG88
-                let count = (mw as usize) * (mh as usize);
-                let mut v = vec![0u8; count * 4];
+                let mut v = vec![0u8; expected_rgba];
                 for i in 0..count {
                     let s = i * 2;
                     let r = *payload.get(s).unwrap_or(&0);
@@ -560,8 +655,7 @@ pub unsafe fn decode_tex(data: &[u8]) -> Result<DecodedTex, String> {
             }
             9 => {
                 // R8 mask -> put value in R,G,B and A
-                let count = (mw as usize) * (mh as usize);
-                let mut v = vec![0u8; count * 4];
+                let mut v = vec![0u8; expected_rgba];
                 for i in 0..count {
                     let g = *payload.get(i).unwrap_or(&0);
                     v[i * 4] = g;
@@ -615,4 +709,82 @@ fn lz4_and_dxt_unit() {
     let rgba = decode_dxt1(&blk, 4, 4);
     assert_eq!(rgba.len(), 64);
     assert_eq!(&rgba[0..4], &[255, 0, 0, 255]);
+
+    // Single DXT3 block with explicit alpha nibbles (0x0, 0xF) and pure green (RGB565 = 0x07E0)
+    let mut dxt3 = [0u8; 16];
+    dxt3[0] = 0xF0; // pixel 0 alpha=0, pixel 1 alpha=255
+    dxt3[8..10].copy_from_slice(&0x07E0u16.to_le_bytes());
+    let g3 = decode_dxt3(&dxt3, 4, 4);
+    assert_eq!(&g3[0..4], &[0, 255, 0, 0]);
+    assert_eq!(&g3[4..8], &[0, 255, 0, 255]);
+}
+
+#[test]
+fn decode_tex_pot_crop_and_multipage_spritesheet_filter() {
+    // 1. POT-padded 4x4 RGBA texture with image_width=3, image_height=2 must crop to 3x2.
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"TEXV0005\0TEXI0001\0");
+    buf.extend_from_slice(&0i32.to_le_bytes()); // RGBA8888
+    buf.extend_from_slice(&2u32.to_le_bytes()); // clamp
+    buf.extend_from_slice(&4u32.to_le_bytes()); // tex_w
+    buf.extend_from_slice(&4u32.to_le_bytes()); // tex_h
+    buf.extend_from_slice(&3u32.to_le_bytes()); // img_w
+    buf.extend_from_slice(&2u32.to_le_bytes()); // img_h
+    buf.extend_from_slice(&0u32.to_le_bytes()); // unk0
+    buf.extend_from_slice(b"TEXB0004\0");
+    buf.extend_from_slice(&1u32.to_le_bytes()); // image_count
+    buf.extend_from_slice(&(-1i32).to_le_bytes()); // freeimage_fmt
+    buf.extend_from_slice(&0u32.to_le_bytes()); // is_video_mp4
+    buf.extend_from_slice(&1u32.to_le_bytes()); // mip_count
+    buf.extend_from_slice(&4u32.to_le_bytes()); // mw
+    buf.extend_from_slice(&4u32.to_le_bytes()); // mh
+    buf.extend_from_slice(&0u32.to_le_bytes()); // lz4_flag
+    buf.extend_from_slice(&0u32.to_le_bytes()); // decomp_size
+    let pixels = [10u8, 20, 30, 255].repeat(16);
+    buf.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&pixels);
+    let dec = unsafe { decode_tex(&buf).unwrap() };
+    assert_eq!((dec.width, dec.height), (3, 2));
+    assert_eq!(dec.rgba.len(), 3 * 2 * 4);
+
+    // 2. Multi-page TEXS0003 spritesheet keeps only image_id == 0 frames.
+    let mut sp = Vec::new();
+    sp.extend_from_slice(b"TEXV0005\0TEXI0001\0");
+    sp.extend_from_slice(&0i32.to_le_bytes());
+    sp.extend_from_slice(&6u32.to_le_bytes()); // clamp | is_gif
+    sp.extend_from_slice(&4u32.to_le_bytes());
+    sp.extend_from_slice(&2u32.to_le_bytes());
+    sp.extend_from_slice(&4u32.to_le_bytes());
+    sp.extend_from_slice(&2u32.to_le_bytes());
+    sp.extend_from_slice(&0u32.to_le_bytes());
+    sp.extend_from_slice(b"TEXB0004\0");
+    sp.extend_from_slice(&2u32.to_le_bytes()); // 2 pages
+    sp.extend_from_slice(&(-1i32).to_le_bytes());
+    sp.extend_from_slice(&0u32.to_le_bytes());
+    for page in 0..2 {
+        sp.extend_from_slice(&1u32.to_le_bytes()); // 1 mip
+        sp.extend_from_slice(&4u32.to_le_bytes());
+        sp.extend_from_slice(&2u32.to_le_bytes());
+        sp.extend_from_slice(&0u32.to_le_bytes());
+        sp.extend_from_slice(&0u32.to_le_bytes());
+        let p = [if page == 0 { 255u8 } else { 0u8 }, 0, 0, 255].repeat(8);
+        sp.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        sp.extend_from_slice(&p);
+    }
+    sp.extend_from_slice(b"TEXS0003\0");
+    sp.extend_from_slice(&3u32.to_le_bytes()); // 3 frames (2 on page 0, 1 on page 1)
+    sp.extend_from_slice(&2u32.to_le_bytes()); // gif_w
+    sp.extend_from_slice(&2u32.to_le_bytes()); // gif_h
+    for (iid, x, ft) in [(0i32, 0.0f32, 0.05f32), (0, 2.0, f32::NAN), (1, 0.0, 0.05)] {
+        sp.extend_from_slice(&iid.to_le_bytes());
+        sp.extend_from_slice(&ft.to_le_bytes());
+        for f in [x, 0.0f32, 2.0, 0.0, 0.0, 2.0] {
+            sp.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    let sdec = unsafe { decode_tex(&sp).unwrap() };
+    assert_eq!(sdec.frames.len(), 2);
+    assert_eq!(sdec.frames[0].x, 0.0);
+    assert_eq!(sdec.frames[1].x, 2.0);
+    assert!((sdec.frames[1].frametime - 0.1).abs() < 1e-5);
 }

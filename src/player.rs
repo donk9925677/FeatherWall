@@ -322,20 +322,24 @@ impl Player {
             }
         }
 
-        // Only re-scan system processes every 30s (instead of every 1s!) -> eliminates huge CPU overhead!
-        if !self.test && self.last_conflict_check.elapsed() >= Duration::from_secs(30) {
-            self.conflict = desktop::detect_conflict();
-            self.last_conflict_check = Instant::now();
-        }
-
         self.hidden = self.pause_covered
             && if self.test {
                 self.simulate_cover && self.born.elapsed().as_secs() >= 4
             } else {
-                desktop::covered()
+                desktop::covered_for_window(self.surface.hwnd)
             };
 
         let effectively_paused = self.hidden || self.paused;
+
+        // Only re-scan system processes every 30s while actively visible -> avoids periodic scans while occluded/paused.
+        if !self.test
+            && !effectively_paused
+            && self.last_conflict_check.elapsed() >= Duration::from_secs(30)
+        {
+            self.conflict = desktop::detect_conflict();
+            self.last_conflict_check = Instant::now();
+        }
+
         match &mut self.backend {
             ActiveBackend::Sandbox(r) => r.tick(&self.surface, effectively_paused)?,
             ActiveBackend::Video(v) => {
@@ -345,7 +349,9 @@ impl Player {
                 if let Some(a) = audio {
                     a.set_paused(effectively_paused);
                 }
-                if !effectively_paused {
+                if effectively_paused {
+                    let _ = renderer.tick(true);
+                } else {
                     let _ = renderer
                         .tick(false)
                         .map_err(|e| format!("场景渲染异常: {e}"))?;
@@ -358,6 +364,7 @@ impl Player {
 
         if effectively_paused {
             self.meter = None;
+            self.cpu = None;
         } else {
             if self.meter.is_none() {
                 self.meter = match &self.backend {
